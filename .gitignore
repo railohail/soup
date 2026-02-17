@@ -189,3 +189,6 @@ test_visualizations/
 data/
 
 debugging/
+
+# Township training outputs
+output_township/

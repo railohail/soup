@@ -71,6 +71,7 @@ class ModelConfig(BaseConfig):
     cls_loss_coef: float = 1.0
     segmentation_head: bool = False
     mask_downsample_ratio: int = 4
+    num_townships: int = 0
     license: str = "Apache-2.0"
 
     @field_validator("pretrain_weights", mode="after")
@@ -332,3 +333,15 @@ class SegmentationTrainConfig(TrainConfig):
     mask_dice_loss_coef: float = 5.0
     cls_loss_coef: float = 5.0
     segmentation_head: bool = True
+
+
+class RFDETRLargeTownshipConfig(RFDETRLargeConfig):
+    num_townships: int = 369
+
+
+class TownshipTrainConfig(TrainConfig):
+    num_townships: int = 369
+    township_loss_coef: float = 1.0
+    township_to_county_map: Optional[str] = None
+    hierarchy_ann_file: str = "_annotations_hierarchy.coco.json"
+    dataset_file: Literal["coco", "o365", "roboflow", "yolo", "hierarchy"] = "hierarchy"

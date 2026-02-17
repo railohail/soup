@@ -58,7 +58,8 @@ class LWDETR(nn.Module):
                  group_detr=1,
                  two_stage=False,
                  lite_refpoint_refine=False,
-                 bbox_reparam=False):
+                 bbox_reparam=False,
+                 num_townships=0):
         """ Initializes the model.
         Parameters:
             backbone: torch module of the backbone to be used. See backbone.py
@@ -69,6 +70,7 @@ class LWDETR(nn.Module):
             aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
             group_detr: Number of groups to speed detr training. Default is 1.
             lite_refpoint_refine: TODO
+            num_townships: number of township classes for auxiliary head (0 = disabled)
         """
         super().__init__()
         self.num_queries = num_queries
@@ -77,6 +79,15 @@ class LWDETR(nn.Module):
         self.class_embed = nn.Linear(hidden_dim, num_classes)
         self.bbox_embed = MLP(hidden_dim, hidden_dim, 4, 3)
         self.segmentation_head = segmentation_head
+
+        # Township auxiliary classification head
+        if num_townships > 0:
+            self.township_head = nn.Linear(hidden_dim, num_townships)
+            prior_prob = 0.01
+            bias_value = -math.log((1 - prior_prob) / prior_prob)
+            self.township_head.bias.data = torch.ones(num_townships) * bias_value
+        else:
+            self.township_head = None
 
         query_dim=4
         self.refpoint_embed = nn.Embedding(num_queries * group_detr, query_dim)
@@ -192,14 +203,21 @@ class LWDETR(nn.Module):
 
             outputs_class = self.class_embed(hs)
 
+            outputs_township = self.township_head(hs) if self.township_head is not None else None
+
             if self.segmentation_head is not None:
                 outputs_masks = seg_head_fwd(features[0].tensors, hs, samples.tensors.shape[-2:])
 
             out = {'pred_logits': outputs_class[-1], 'pred_boxes': outputs_coord[-1]}
+            if outputs_township is not None:
+                out['pred_township_logits'] = outputs_township[-1]
             if self.segmentation_head is not None:
                 out['pred_masks'] = outputs_masks[-1]
             if self.aux_loss:
-                out['aux_outputs'] = self._set_aux_loss(outputs_class, outputs_coord, outputs_masks if self.segmentation_head is not None else None)
+                out['aux_outputs'] = self._set_aux_loss(
+                    outputs_class, outputs_coord,
+                    outputs_masks if self.segmentation_head is not None else None,
+                    outputs_township)
 
         if self.two_stage:
             group_detr = self.group_detr if self.training else 1
@@ -262,16 +280,20 @@ class LWDETR(nn.Module):
             return outputs_coord, outputs_class
 
     @torch.jit.unused
-    def _set_aux_loss(self, outputs_class, outputs_coord, outputs_masks):
+    def _set_aux_loss(self, outputs_class, outputs_coord, outputs_masks, outputs_township=None):
         # this is a workaround to make torchscript happy, as torchscript
         # doesn't support dictionary with non-homogeneous values, such
         # as a dict having both a Tensor and a list.
         if outputs_masks is not None:
-            return [{'pred_logits': a, 'pred_boxes': b, 'pred_masks': c}
-                    for a, b, c in zip(outputs_class[:-1], outputs_coord[:-1], outputs_masks[:-1])]
+            aux = [{'pred_logits': a, 'pred_boxes': b, 'pred_masks': c}
+                   for a, b, c in zip(outputs_class[:-1], outputs_coord[:-1], outputs_masks[:-1])]
         else:
-            return [{'pred_logits': a, 'pred_boxes': b}
-                    for a, b in zip(outputs_class[:-1], outputs_coord[:-1])]
+            aux = [{'pred_logits': a, 'pred_boxes': b}
+                   for a, b in zip(outputs_class[:-1], outputs_coord[:-1])]
+        if outputs_township is not None:
+            for i, t in enumerate(outputs_township[:-1]):
+                aux[i]['pred_township_logits'] = t
+        return aux
 
     def update_drop_path(self, drop_path_rate, vit_encoder_num_layers):
         """ """
@@ -307,7 +329,8 @@ class SetCriterion(nn.Module):
                 use_varifocal_loss=False,
                 use_position_supervised_loss=False,
                 ia_bce_loss=False,
-                mask_point_sample_ratio: int = 16,):
+                mask_point_sample_ratio: int = 16,
+                num_townships: int = 0,):
         """ Create the criterion.
         Parameters:
             num_classes: number of object categories, omitting the special no-object category
@@ -316,6 +339,7 @@ class SetCriterion(nn.Module):
             losses: list of all the losses to be applied. See get_loss for list of available losses.
             focal_alpha: alpha in Focal Loss
             group_detr: Number of groups to speed detr training. Default is 1.
+            num_townships: number of township classes for auxiliary loss (0 = disabled)
         """
         super().__init__()
         self.num_classes = num_classes
@@ -329,6 +353,7 @@ class SetCriterion(nn.Module):
         self.use_position_supervised_loss = use_position_supervised_loss
         self.ia_bce_loss = ia_bce_loss
         self.mask_point_sample_ratio = mask_point_sample_ratio
+        self.num_townships = num_townships
 
     def loss_labels(self, outputs, targets, indices, num_boxes, log=True):
         """Classification loss (Binary focal loss)
@@ -458,6 +483,58 @@ class SetCriterion(nn.Module):
         losses['loss_giou'] = loss_giou.sum() / num_boxes
         return losses
 
+    def loss_township(self, outputs, targets, indices, num_boxes, log=True):
+        """Township auxiliary classification loss (sigmoid focal loss).
+        Only computed for matched boxes that have valid township labels (>= 0).
+        County-only boxes (township_labels == -1) are excluded from this loss.
+        """
+        assert 'pred_township_logits' in outputs
+        src_logits = outputs['pred_township_logits']  # [B, Q, num_townships]
+        device = src_logits.device
+
+        idx = self._get_src_permutation_idx(indices)
+        target_township_o = torch.cat(
+            [t["township_labels"][J] for t, (_, J) in zip(targets, indices)])
+
+        # Mask: only compute loss for boxes with valid township labels
+        valid_mask = (target_township_o >= 0).cpu()  # keep on CPU to match idx device
+
+        if valid_mask.sum() == 0:
+            # No township annotations in this batch — return zero loss with grad
+            return {'loss_township_ce': src_logits.sum() * 0.0}
+
+        # Filter to only valid (township-labeled) matches
+        valid_batch_idx = idx[0][valid_mask]
+        valid_src_idx = idx[1][valid_mask]
+        valid_township_ids = target_township_o[valid_mask.to(target_township_o.device)]
+
+        # Build target tensor: sentinel for all positions, real IDs only for valid matches
+        target_classes = torch.full(
+            src_logits.shape[:2], self.num_townships,
+            dtype=torch.int64, device=device)
+        target_classes[valid_batch_idx, valid_src_idx] = valid_township_ids
+
+        target_classes_onehot = torch.zeros(
+            [src_logits.shape[0], src_logits.shape[1], src_logits.shape[2] + 1],
+            dtype=src_logits.dtype, layout=src_logits.layout, device=device)
+        target_classes_onehot.scatter_(2, target_classes.unsqueeze(-1), 1)
+        target_classes_onehot = target_classes_onehot[:, :, :-1]  # drop sentinel column
+
+        # Normalize by number of township boxes (not total boxes)
+        num_township_boxes = torch.as_tensor(
+            [valid_mask.sum().item()], dtype=torch.float, device=device)
+        if is_dist_avail_and_initialized():
+            torch.distributed.all_reduce(num_township_boxes)
+        num_township_boxes = torch.clamp(
+            num_township_boxes / get_world_size(), min=1).item()
+
+        loss_ce = sigmoid_focal_loss(
+            src_logits, target_classes_onehot, num_township_boxes,
+            alpha=self.focal_alpha, gamma=2) * src_logits.shape[1]
+
+        losses = {'loss_township_ce': loss_ce}
+        return losses
+
     def loss_masks(self, outputs, targets, indices, num_boxes):
         """Compute BCE-with-logits and Dice losses for segmentation masks on matched pairs.
         Expects outputs to contain 'pred_masks' of shape [B, Q, H, W] and targets with key 'masks'.
@@ -566,6 +643,7 @@ class SetCriterion(nn.Module):
             'cardinality': self.loss_cardinality,
             'boxes': self.loss_boxes,
             'masks': self.loss_masks,
+            'township': self.loss_township,
         }
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
@@ -614,6 +692,9 @@ class SetCriterion(nn.Module):
             enc_outputs = outputs['enc_outputs']
             indices = self.matcher(enc_outputs, targets, group_detr=group_detr)
             for loss in self.losses:
+                # Skip township loss for encoder outputs (no township head on encoder)
+                if loss == 'township' and 'pred_township_logits' not in enc_outputs:
+                    continue
                 kwargs = {}
                 if loss == 'labels':
                     # Logging is enabled only for the last layer
@@ -841,6 +922,8 @@ def build_model(args):
 
     segmentation_head = SegmentationHead(args.hidden_dim, args.dec_layers, downsample_ratio=args.mask_downsample_ratio) if args.segmentation_head else None
 
+    num_townships = getattr(args, 'num_townships', 0)
+
     model = LWDETR(
         backbone,
         transformer,
@@ -852,6 +935,7 @@ def build_model(args):
         two_stage=args.two_stage,
         lite_refpoint_refine=args.lite_refpoint_refine,
         bbox_reparam=args.bbox_reparam,
+        num_townships=num_townships,
     )
     return model
 
@@ -863,6 +947,13 @@ def build_criterion_and_postprocessors(args):
     if args.segmentation_head:
         weight_dict['loss_mask_ce'] = args.mask_ce_loss_coef
         weight_dict['loss_mask_dice'] = args.mask_dice_loss_coef
+
+    # Township auxiliary loss weight
+    num_townships = getattr(args, 'num_townships', 0)
+    township_loss_coef = getattr(args, 'township_loss_coef', 1.0)
+    if num_townships > 0:
+        weight_dict['loss_township_ce'] = township_loss_coef
+
     # TODO this is a hack
     if args.aux_loss:
         aux_weight_dict = {}
@@ -875,23 +966,23 @@ def build_criterion_and_postprocessors(args):
     losses = ['labels', 'boxes', 'cardinality']
     if args.segmentation_head:
         losses.append('masks')
+    if num_townships > 0:
+        losses.append('township')
 
     sum_group_losses = getattr(args, 'sum_group_losses', False)
+    criterion_kwargs = dict(
+        matcher=matcher, weight_dict=weight_dict,
+        focal_alpha=args.focal_alpha, losses=losses,
+        group_detr=args.group_detr, sum_group_losses=sum_group_losses,
+        use_varifocal_loss=args.use_varifocal_loss,
+        use_position_supervised_loss=args.use_position_supervised_loss,
+        ia_bce_loss=args.ia_bce_loss,
+        num_townships=num_townships,
+    )
     if args.segmentation_head:
-        criterion = SetCriterion(args.num_classes + 1, matcher=matcher, weight_dict=weight_dict,
-                                focal_alpha=args.focal_alpha, losses=losses,
-                                group_detr=args.group_detr, sum_group_losses=sum_group_losses,
-                                use_varifocal_loss = args.use_varifocal_loss,
-                                use_position_supervised_loss=args.use_position_supervised_loss,
-                                ia_bce_loss=args.ia_bce_loss,
-                                mask_point_sample_ratio=args.mask_point_sample_ratio)
-    else:
-        criterion = SetCriterion(args.num_classes + 1, matcher=matcher, weight_dict=weight_dict,
-                                focal_alpha=args.focal_alpha, losses=losses,
-                                group_detr=args.group_detr, sum_group_losses=sum_group_losses,
-                                use_varifocal_loss = args.use_varifocal_loss,
-                                use_position_supervised_loss=args.use_position_supervised_loss,
-                                ia_bce_loss=args.ia_bce_loss)
+        criterion_kwargs['mask_point_sample_ratio'] = args.mask_point_sample_ratio
+
+    criterion = SetCriterion(args.num_classes + 1, **criterion_kwargs)
     criterion.to(device)
     postprocess = PostProcess(num_select=args.num_select)
 

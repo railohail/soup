@@ -34,6 +34,7 @@ from rfdetr.config import (
     RFDETRBaseConfig,
     RFDETRLargeConfig,
     RFDETRLargeDeprecatedConfig,
+    RFDETRLargeTownshipConfig,
     RFDETRMediumConfig,
     RFDETRNanoConfig,
     RFDETRSeg2XLargeConfig,
@@ -45,6 +46,7 @@ from rfdetr.config import (
     RFDETRSegXLargeConfig,
     RFDETRSmallConfig,
     SegmentationTrainConfig,
+    TownshipTrainConfig,
     TrainConfig,
 )
 from rfdetr.main import Model
@@ -651,3 +653,79 @@ class RFDETRSeg2XLarge(RFDETR):
 
     def get_train_config(self, **kwargs):
         return SegmentationTrainConfig(**kwargs)
+
+
+class RFDETRLargeTownship(RFDETR):
+    """RF-DETR Large with auxiliary township classification head.
+
+    Uses the same RFDETRLargeConfig for the model architecture, but adds
+    a township classification head and trains with both county and township
+    losses jointly.
+    """
+    size = "rfdetr-large"
+
+    def get_model_config(self, **kwargs):
+        return RFDETRLargeTownshipConfig(**kwargs)
+
+    def get_train_config(self, **kwargs):
+        return TownshipTrainConfig(**kwargs)
+
+    def train_from_config(self, config: TownshipTrainConfig, **kwargs):
+        # Load county categories from the hierarchy dataset
+        hierarchy_ann = os.path.join(
+            config.dataset_dir, "train", config.hierarchy_ann_file)
+        if not os.path.exists(hierarchy_ann):
+            # Fall back to valid
+            hierarchy_ann = os.path.join(
+                config.dataset_dir, "valid", config.hierarchy_ann_file)
+
+        with open(hierarchy_ann, "r") as f:
+            anns = json.load(f)
+        class_names = [c["name"] for c in anns["categories"]]
+        num_classes = len(class_names) + 1  # +1 for roboflow-style indexing
+        self.model.class_names = class_names
+
+        if self.model_config.num_classes != num_classes:
+            logger.warning(
+                f"Reinitializing detection head with {num_classes} classes."
+            )
+            self.model.reinitialize_detection_head(num_classes)
+
+        train_config = config.dict()
+        model_config = self.model_config.dict()
+        model_config.pop("num_classes", None)
+        if "class_names" in model_config:
+            model_config.pop("class_names")
+
+        if "class_names" in train_config and train_config["class_names"] is None:
+            train_config["class_names"] = class_names
+
+        for k in list(train_config.keys()):
+            if k in model_config:
+                model_config.pop(k)
+            if k in kwargs:
+                kwargs.pop(k)
+
+        all_kwargs = {**model_config, **train_config, **kwargs, "num_classes": num_classes}
+
+        metrics_plot_sink = MetricsPlotSink(output_dir=config.output_dir)
+        self.callbacks["on_fit_epoch_end"].append(metrics_plot_sink.update)
+        self.callbacks["on_train_end"].append(metrics_plot_sink.save)
+
+        if config.tensorboard:
+            metrics_tensor_board_sink = MetricsTensorBoardSink(output_dir=config.output_dir)
+            self.callbacks["on_fit_epoch_end"].append(metrics_tensor_board_sink.update)
+            self.callbacks["on_train_end"].append(metrics_tensor_board_sink.close)
+
+        if config.early_stopping:
+            from rfdetr.util.early_stopping import EarlyStoppingCallback
+            early_stopping_callback = EarlyStoppingCallback(
+                model=self.model,
+                patience=config.early_stopping_patience,
+                min_delta=config.early_stopping_min_delta,
+                use_ema=config.early_stopping_use_ema,
+                segmentation_head=config.segmentation_head,
+            )
+            self.callbacks["on_fit_epoch_end"].append(early_stopping_callback.update)
+
+        self.model.train(**all_kwargs, callbacks=self.callbacks)
