@@ -71,6 +71,7 @@ class ModelConfig(BaseConfig):
     cls_loss_coef: float = 1.0
     segmentation_head: bool = False
     mask_downsample_ratio: int = 4
+    num_townships: int = 0
     license: str = "Apache-2.0"
 
     @field_validator("pretrain_weights", mode="after")
@@ -171,6 +172,41 @@ class RFDETRLargeConfig(ModelConfig):
     pretrain_weights: Optional[str] = "rf-detr-large-2026.pth"
     resolution: int = 704
 
+
+class RFDETRXLargeConfig(ModelConfig):
+    encoder: Literal["dinov2_windowed_base"] = "dinov2_windowed_base"
+    hidden_dim: int = 512
+    dec_layers: int = 5
+    sa_nheads: int = 16
+    ca_nheads: int = 32
+    dec_n_points: int = 4
+    num_windows: int = 1
+    patch_size: int = 20
+    projector_scale: List[Literal["P4"]] = ["P4"]
+    out_feature_indexes: List[int] = [3, 6, 9, 12]
+    num_classes: int = 365
+    positional_encoding_size: int = 700 // 20
+    resolution: int = 700
+    pretrain_weights: Optional[str] = "rf-detr-xlarge.pth"
+    license: str = "PML-1.0"
+
+
+class RFDETR2XLargeConfig(ModelConfig):
+    encoder: Literal["dinov2_windowed_base"] = "dinov2_windowed_base"
+    hidden_dim: int = 512
+    dec_layers: int = 5
+    sa_nheads: int = 16
+    ca_nheads: int = 32
+    dec_n_points: int = 4
+    num_windows: int = 2
+    patch_size: int = 20
+    projector_scale: List[Literal["P4"]] = ["P4"]
+    out_feature_indexes: List[int] = [3, 6, 9, 12]
+    num_classes: int = 365
+    positional_encoding_size: int = 880 // 20
+    resolution: int = 880
+    pretrain_weights: Optional[str] = "rf-detr-xxlarge.pth"
+    license: str = "PML-1.0"
 
 
 class RFDETRSegPreviewConfig(RFDETRBaseConfig):
@@ -280,6 +316,8 @@ class TrainConfig(BaseModel):
     ema_decay: float = 0.993
     ema_tau: int = 100
     lr_drop: int = 100
+    lr_scheduler: Literal["step", "cosine"] = "step"
+    lr_min_factor: float = 0.0
     checkpoint_interval: int = 10
     warmup_epochs: float = 0.0
     lr_vit_layer_decay: float = 0.8
@@ -332,3 +370,48 @@ class SegmentationTrainConfig(TrainConfig):
     mask_dice_loss_coef: float = 5.0
     cls_loss_coef: float = 5.0
     segmentation_head: bool = True
+
+
+class RFDETRLargeTownshipConfig(RFDETRLargeConfig):
+    num_townships: int = 369
+
+
+class RFDETRLargeTownshipEnrichmentConfig(RFDETRLargeConfig):
+    num_townships: int = 369
+    use_township_enrichment: bool = True
+    township_feat_dim: Optional[int] = None  # defaults to hidden_dim // 4
+
+
+class TownshipTrainConfig(TrainConfig):
+    num_townships: int = 369
+    township_loss_coef: float = 1.0
+    township_to_county_map: Optional[str] = None
+    hierarchy_ann_file: str = "_annotations_hierarchy.coco.json"
+    dataset_file: Literal["coco", "o365", "roboflow", "yolo", "hierarchy"] = "hierarchy"
+
+
+class TownshipEnrichmentTrainConfig(TownshipTrainConfig):
+    use_township_enrichment: bool = True
+    township_feat_dim: Optional[int] = None  # defaults to hidden_dim // 4
+
+
+class RFDETRSeg2XLargeTownshipEnrichmentConfig(RFDETRSeg2XLargeConfig):
+    num_townships: int = 369
+    use_township_enrichment: bool = True
+    township_feat_dim: Optional[int] = None  # defaults to hidden_dim // 4
+
+
+class RFDETR2XLargeTownshipEnrichmentConfig(RFDETR2XLargeConfig):
+    num_townships: int = 369
+    use_township_enrichment: bool = True
+    township_feat_dim: Optional[int] = None  # defaults to hidden_dim // 4
+
+
+class SegTownshipEnrichmentTrainConfig(SegmentationTrainConfig):
+    num_townships: int = 369
+    township_loss_coef: float = 1.0
+    township_to_county_map: Optional[str] = None
+    hierarchy_ann_file: str = "_annotations_hierarchy.coco.json"
+    dataset_file: Literal["coco", "o365", "roboflow", "yolo", "hierarchy"] = "hierarchy"
+    use_township_enrichment: bool = True
+    township_feat_dim: Optional[int] = None  # defaults to hidden_dim // 4

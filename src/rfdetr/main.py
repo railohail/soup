@@ -344,8 +344,9 @@ class Model:
                 args.start_epoch = checkpoint['epoch'] + 1
 
         if args.eval:
-            test_stats, coco_evaluator = evaluate(
-                model, criterion, postprocess, data_loader_val, base_ds, device, args)
+            with torch.no_grad():
+                test_stats, coco_evaluator = evaluate(
+                    model, criterion, postprocess, data_loader_val, base_ds, device, args)
             if args.output_dir:
                 if not args.segmentation_head:
                     save_on_master(coco_evaluator.coco_eval["bbox"].eval, output_dir / "eval.pth")
@@ -443,9 +444,10 @@ class Model:
                         'epoch': epoch,
                         'n_parameters': n_parameters}
             if args.use_ema:
-                ema_test_stats, _ = evaluate(
-                    self.ema_m.module, criterion, postprocess, data_loader_val, base_ds, device, args=args
-                )
+                with torch.no_grad():
+                    ema_test_stats, _ = evaluate(
+                        self.ema_m.module, criterion, postprocess, data_loader_val, base_ds, device, args=args
+                    )
                 log_stats.update({f'ema_test_{k}': v for k,v in ema_test_stats.items()})
                 if not args.segmentation_head:
                     map_ema = ema_test_stats["coco_eval_bbox"][0]
@@ -547,9 +549,10 @@ class Model:
             model.load_state_dict(best_state_dict)
             model.eval()
 
-            test_stats, _ = evaluate(
-                model, criterion, postprocess, data_loader_test, base_ds_test, device, args=args
-            )
+            with torch.no_grad():
+                test_stats, _ = evaluate(
+                    model, criterion, postprocess, data_loader_test, base_ds_test, device, args=args
+                )
             logger.info(f"Test results: {test_stats}")
             with open(output_dir / "results.json", "r") as f:
                 results = json.load(f)
@@ -1046,6 +1049,14 @@ def populate_args(
     early_stopping_min_delta=0.001,
     early_stopping_use_ema=False,
     gradient_checkpointing=False,
+    # Township auxiliary head parameters
+    num_townships=0,
+    township_loss_coef=1.0,
+    township_to_county_map=None,
+    hierarchy_ann_file='_annotations_hierarchy.coco.json',
+    # Township enrichment parameters
+    use_township_enrichment=False,
+    township_feat_dim=None,
     # Additional
     subcommand=None,
     **extra_kwargs  # To handle any unexpected arguments
@@ -1147,6 +1158,12 @@ def populate_args(
         early_stopping_min_delta=early_stopping_min_delta,
         early_stopping_use_ema=early_stopping_use_ema,
         gradient_checkpointing=gradient_checkpointing,
+        num_townships=num_townships,
+        township_loss_coef=township_loss_coef,
+        township_to_county_map=township_to_county_map,
+        hierarchy_ann_file=hierarchy_ann_file,
+        use_township_enrichment=use_township_enrichment,
+        township_feat_dim=township_feat_dim,
         **extra_kwargs
     )
     return args

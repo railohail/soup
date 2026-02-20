@@ -370,6 +370,7 @@ def coco_extended_metrics(coco_eval):
         "f1_score" : best['macro_f1'],
     }
 
+@torch.no_grad()
 def evaluate(model, criterion, postprocess, data_loader, base_ds, device, args=None):
     model.eval()
     if args.fp16_eval:

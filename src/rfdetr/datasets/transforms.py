@@ -36,6 +36,16 @@ from rfdetr.util.box_ops import box_xyxy_to_cxcywh
 from rfdetr.util.misc import interpolate
 
 
+def _crop_boxes(boxes: torch.Tensor, region: Tuple[int, int, int, int]) -> torch.Tensor:
+    """Crop boxes to a region and clamp. Returns (cropped_boxes, keep_mask)."""
+    i, j, h, w = region
+    max_size = torch.as_tensor([w, h], dtype=torch.float32)
+    cropped = boxes - torch.as_tensor([j, i, j, i])
+    cropped = torch.min(cropped.reshape(-1, 2, 2), max_size)
+    cropped = cropped.clamp(min=0)
+    return cropped.reshape(-1, 4)
+
+
 def crop(image: PIL.Image.Image, target: Dict[str, Any], region: Tuple[int, int, int, int]) -> Tuple[PIL.Image.Image, Dict[str, Any]]:
     cropped_image = F.crop(image, *region)
 
@@ -49,12 +59,9 @@ def crop(image: PIL.Image.Image, target: Dict[str, Any], region: Tuple[int, int,
 
     if "boxes" in target:
         boxes = target["boxes"]
-        max_size = torch.as_tensor([w, h], dtype=torch.float32)
-        cropped_boxes = boxes - torch.as_tensor([j, i, j, i])
-        cropped_boxes = torch.min(cropped_boxes.reshape(-1, 2, 2), max_size)
-        cropped_boxes = cropped_boxes.clamp(min=0)
-        area = (cropped_boxes[:, 1, :] - cropped_boxes[:, 0, :]).prod(dim=1)
-        target["boxes"] = cropped_boxes.reshape(-1, 4)
+        cropped_boxes = _crop_boxes(boxes, region)
+        area = (cropped_boxes.reshape(-1, 2, 2)[:, 1, :] - cropped_boxes.reshape(-1, 2, 2)[:, 0, :]).prod(dim=1)
+        target["boxes"] = cropped_boxes
         target["area"] = area
         fields.append("boxes")
 
@@ -76,7 +83,22 @@ def crop(image: PIL.Image.Image, target: Dict[str, Any], region: Tuple[int, int,
         for field in fields:
             target[field] = target[field][keep]
 
+    # Handle township boxes separately (they have their own keep mask)
+    if "township_boxes" in target and len(target["township_boxes"]) > 0:
+        t_cropped = _crop_boxes(target["township_boxes"], region)
+        t_keep = torch.all(t_cropped.reshape(-1, 2, 2)[:, 1, :] > t_cropped.reshape(-1, 2, 2)[:, 0, :], dim=1)
+        target["township_boxes"] = t_cropped[t_keep]
+        target["township_ids"] = target["township_ids"][t_keep]
+    elif "township_boxes" in target:
+        pass  # empty tensor, nothing to crop
+
     return cropped_image, target
+
+
+def _hflip_boxes(boxes: torch.Tensor, image_width: int) -> torch.Tensor:
+    """Horizontally flip xyxy boxes."""
+    boxes = boxes[:, [2, 1, 0, 3]] * torch.as_tensor([-1, 1, -1, 1]) + torch.as_tensor([image_width, 0, image_width, 0])
+    return boxes
 
 
 def hflip(image: PIL.Image.Image, target: Dict[str, Any]) -> Tuple[PIL.Image.Image, Dict[str, Any]]:
@@ -86,9 +108,10 @@ def hflip(image: PIL.Image.Image, target: Dict[str, Any]) -> Tuple[PIL.Image.Ima
 
     target = target.copy()
     if "boxes" in target:
-        boxes = target["boxes"]
-        boxes = boxes[:, [2, 1, 0, 3]] * torch.as_tensor([-1, 1, -1, 1]) + torch.as_tensor([w, 0, w, 0])
-        target["boxes"] = boxes
+        target["boxes"] = _hflip_boxes(target["boxes"], w)
+
+    if "township_boxes" in target and len(target["township_boxes"]) > 0:
+        target["township_boxes"] = _hflip_boxes(target["township_boxes"], w)
 
     if "masks" in target:
         target['masks'] = target['masks'].flip(-1)
@@ -134,13 +157,14 @@ def resize(image: PIL.Image.Image, target: Optional[Dict[str, Any]], size: Union
     ratios = tuple(
         float(s) / float(s_orig) for s, s_orig in zip(rescaled_image.size, image.size))
     ratio_width, ratio_height = ratios
+    scale_factor = torch.as_tensor([ratio_width, ratio_height, ratio_width, ratio_height])
 
     target = target.copy()
     if "boxes" in target:
-        boxes = target["boxes"]
-        scaled_boxes = boxes * torch.as_tensor(
-            [ratio_width, ratio_height, ratio_width, ratio_height])
-        target["boxes"] = scaled_boxes
+        target["boxes"] = target["boxes"] * scale_factor
+
+    if "township_boxes" in target and len(target["township_boxes"]) > 0:
+        target["township_boxes"] = target["township_boxes"] * scale_factor
 
     if "area" in target:
         area = target["area"]
@@ -240,13 +264,14 @@ class SquareResize(object):
         ratios = tuple(
             float(s) / float(s_orig) for s, s_orig in zip(rescaled_img.size, img.size))
         ratio_width, ratio_height = ratios
+        scale_factor = torch.as_tensor([ratio_width, ratio_height, ratio_width, ratio_height])
 
         target = target.copy()
         if "boxes" in target:
-            boxes = target["boxes"]
-            scaled_boxes = boxes * torch.as_tensor(
-                [ratio_width, ratio_height, ratio_width, ratio_height])
-            target["boxes"] = scaled_boxes
+            target["boxes"] = target["boxes"] * scale_factor
+
+        if "township_boxes" in target and len(target["township_boxes"]) > 0:
+            target["township_boxes"] = target["township_boxes"] * scale_factor
 
         if "area" in target:
             area = target["area"]
@@ -367,7 +392,10 @@ class Pad(object):
         if 'boxes' in target and len(target['boxes']) > 0:
             boxes = np.asarray(target["boxes"])
             target["boxes"]  = torch.from_numpy(self.apply_bbox(boxes, offsets))
-            target["size"] = torch.tensor([h, w])
+        if 'township_boxes' in target and len(target['township_boxes']) > 0:
+            t_boxes = np.asarray(target["township_boxes"])
+            target["township_boxes"] = torch.from_numpy(self.apply_bbox(t_boxes, offsets))
+        target["size"] = torch.tensor([h, w])
 
         return im, target
 
@@ -455,11 +483,17 @@ class Normalize(object):
             return image, None
         target = target.copy()
         h, w = image.shape[-2:]
+        norm_factor = torch.tensor([w, h, w, h], dtype=torch.float32)
         if "boxes" in target:
             boxes = target["boxes"]
             boxes = box_xyxy_to_cxcywh(boxes)
-            boxes = boxes / torch.tensor([w, h, w, h], dtype=torch.float32)
+            boxes = boxes / norm_factor
             target["boxes"] = boxes
+        if "township_boxes" in target and len(target["township_boxes"]) > 0:
+            t_boxes = target["township_boxes"]
+            t_boxes = box_xyxy_to_cxcywh(t_boxes)
+            t_boxes = t_boxes / norm_factor
+            target["township_boxes"] = t_boxes
         return image, target
 
 
